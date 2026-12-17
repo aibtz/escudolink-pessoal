@@ -22,7 +22,7 @@ Extensão de navegador (Manifest V3) para verificação rápida de links suspeit
 
 1. Clone este repositório:
    ```bash
-   git clone [https://github.com/aibtz/escudolink-pessoal.git](https://github.com/aibtz/escudolink-pessoal.git)
+   git clone https://github.com/aibtz/escudolink-pessoal.git
    cd escudolink-pessoal
    ```
 
