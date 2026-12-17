@@ -22,6 +22,26 @@ Extensão de navegador (Manifest V3) para verificação rápida de links suspeit
 
 1. Clone este repositório:
    ```bash
-   git clone https://github.com/aibtz/escudolink-pessoal.git
+   git clone [https://github.com/aibtz/escudolink-pessoal.git](https://github.com/aibtz/escudolink-pessoal.git)
    cd escudolink-pessoal
    ```
+
+2. Instale as dependências:
+   ```bash
+   npm install
+   ```
+
+3. Gere o build da extensão:
+   ```bash
+   npm run build
+   ```
+
+4. Carregue a extensão no navegador (Chrome, Edge, Brave, etc.):
+   - Abra `chrome://extensions/`
+   - Ative o **Modo do desenvolvedor** (no canto superior direito)
+   - Clique em **Carregar sem compactação**
+   - Selecione a pasta `.output/chrome-mv3` gerada dentro do projeto
+
+5. Configure a sua chave da API do VirusTotal:
+   - Clique no ícone da extensão na barra do navegador
+   - Cole a sua chave de API pessoal (ela fica salva apenas localmente no seu dispositivo)
