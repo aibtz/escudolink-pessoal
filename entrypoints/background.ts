@@ -1,5 +1,6 @@
 import { analyzeUrl } from '@/utils/analyzer';
 import { checkDomainAge } from '@/utils/rdap';
+import { sanitizeUrl } from '@/utils/urlSanitizer';
 
 export default defineBackground(() => {
   chrome.runtime.onInstalled.addListener(() => {
@@ -13,7 +14,10 @@ export default defineBackground(() => {
   chrome.contextMenus.onClicked.addListener(async (info) => {
     if (info.menuItemId !== 'escudolink-check' || !info.linkUrl) return;
 
-    await chrome.storage.local.set({ pendingUrl: info.linkUrl });
+    await chrome.storage.local.set({
+      pendingUrl: info.linkUrl,
+      pendingOriginalUrl: info.linkUrl,
+    });
 
     try {
       await chrome.action.openPopup();
@@ -23,9 +27,14 @@ export default defineBackground(() => {
 
     try {
       const report = await analyzeUrl(info.linkUrl);
+      const removed = report.sanitization?.removedParamsCount ?? 0;
+
       await chrome.storage.local.set({
+        pendingUrl: report.finalUrl,
         lastContextReport: report,
-        lastContextUrl: info.linkUrl,
+        lastContextUrl: report.finalUrl,
+        lastContextOriginalUrl: info.linkUrl,
+        lastContextSanitization: report.sanitization,
       });
 
       const title =
@@ -35,7 +44,8 @@ export default defineBackground(() => {
             ? 'ATENÇÃO — Verifique com cuidado'
             : 'SEGURO — Nenhuma ameaça detectada';
 
-      const message = `Destino: ${report.rdap?.domain ?? report.finalUrl} | Saltos: ${report.hops?.length ?? 0} | VT: ${report.vt?.malicious ?? 0} malicioso(s)`;
+      const trackingSuffix = removed > 0 ? ` | Trackers: -${removed}` : '';
+      const message = `Destino: ${report.rdap?.domain ?? report.finalUrl} | Saltos: ${report.hops?.length ?? 0} | VT: ${report.vt?.malicious ?? 0} malicioso(s)${trackingSuffix}`;
 
       try {
         chrome.notifications.create({
@@ -57,7 +67,14 @@ export default defineBackground(() => {
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.type === 'ANALYZE_URL') {
       analyzeUrl(message.url, message.forceRefresh)
-        .then((report) => sendResponse({ ok: true, report }))
+        .then((report) =>
+          sendResponse({
+            ok: true,
+            report,
+            sanitization: report.sanitization,
+            originalUrl: message.url,
+          })
+        )
         .catch((err) => sendResponse({ ok: false, error: String(err) }));
       return true;
     }
@@ -66,8 +83,11 @@ export default defineBackground(() => {
   chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (changeInfo.status !== 'complete' || !tab.url?.startsWith('http')) return;
 
-    const rdap = await checkDomainAge(tab.url);
-    const insecure = !tab.url.startsWith('https://');
+    const sanitized = sanitizeUrl(tab.url);
+    const targetUrl = sanitized.finalUrl;
+
+    const rdap = await checkDomainAge(targetUrl);
+    const insecure = !targetUrl.startsWith('https://');
 
     if (rdap.isNew || insecure) {
       chrome.action.setBadgeText({ tabId, text: '!' });

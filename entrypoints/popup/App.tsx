@@ -1,40 +1,92 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { AnalysisReport } from '@/utils/analyzer';
+import {
+  auditBookmarks,
+  buildFlaggedMarkdown,
+  downloadTextFile,
+  listBookmarkFolders,
+  type AuditProgress,
+  type BookmarkFolderOption,
+} from '@/utils/bookmarksAudit';
+
+function parseWhitelistInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\n,;]+/)
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+}
 
 export default function App() {
   const [url, setUrl] = useState('');
   const [vtApiKey, setVtApiKey] = useState('');
+  const [whitelistText, setWhitelistText] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<AnalysisReport | null>(null);
 
+  const [folders, setFolders] = useState<BookmarkFolderOption[]>([]);
+  const [selectedFolderId, setSelectedFolderId] = useState('');
+  const [includeSubfolders, setIncludeSubfolders] = useState(true);
+
+  const [auditing, setAuditing] = useState(false);
+  const [auditProgress, setAuditProgress] = useState<AuditProgress | null>(null);
+  const [auditSummary, setAuditSummary] = useState<string | null>(null);
+  const cancelAuditRef = useRef(false);
+
   useEffect(() => {
-    chrome.storage.local.get(['vtApiKey', 'pendingUrl'], (res) => {
-      if (typeof res?.vtApiKey === 'string') {
-        setVtApiKey(res.vtApiKey);
-      }
-
-      if (typeof res?.pendingUrl === 'string' && res.pendingUrl.trim()) {
-        const queuedUrl = res.pendingUrl.trim();
-        setUrl(queuedUrl);
-        chrome.storage.local.remove('pendingUrl');
-        return;
-      }
-
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const currentUrl = tabs[0]?.url;
-        if (currentUrl && currentUrl.startsWith('http')) {
-          setUrl(currentUrl);
+    chrome.storage.local.get(
+      ['vtApiKey', 'whitelist', 'pendingUrl', 'lastContextReport'],
+      (res) => {
+        if (typeof res?.vtApiKey === 'string') {
+          setVtApiKey(res.vtApiKey);
         }
-      });
-    });
+
+        if (Array.isArray(res?.whitelist)) {
+          setWhitelistText(res.whitelist.join('\n'));
+        }
+
+        if (res?.lastContextReport && typeof res.lastContextReport === 'object') {
+          setReport(res.lastContextReport as AnalysisReport);
+        }
+
+        if (typeof res?.pendingUrl === 'string' && res.pendingUrl.trim()) {
+          const queuedUrl = res.pendingUrl.trim();
+          setUrl(queuedUrl);
+          chrome.storage.local.remove('pendingUrl');
+          return;
+        }
+
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          const currentUrl = tabs[0]?.url;
+          if (currentUrl && currentUrl.startsWith('http')) {
+            setUrl(currentUrl);
+          }
+        });
+      }
+    );
+
+    listBookmarkFolders()
+      .then((list) => setFolders(list))
+      .catch(() => setFolders([]));
   }, []);
 
-  function handleSaveKey() {
-    chrome.storage.local.set({ vtApiKey: vtApiKey.trim() }, () => {
-      setShowSettings(false);
-    });
+  function handleSaveSettings() {
+    const whitelist = parseWhitelistInput(whitelistText);
+    setWhitelistText(whitelist.join('\n'));
+    chrome.storage.local.set(
+      {
+        vtApiKey: vtApiKey.trim(),
+        whitelist,
+      },
+      () => {
+        setShowSettings(false);
+      }
+    );
   }
 
   async function handleAnalyze(forceRefresh = false) {
@@ -73,6 +125,62 @@ export default function App() {
     }
   }
 
+  async function handleAuditBookmarks() {
+    if (auditing) {
+      cancelAuditRef.current = true;
+      return;
+    }
+
+    cancelAuditRef.current = false;
+    setAuditing(true);
+    setErrorMsg(null);
+    setAuditSummary(null);
+    setAuditProgress(null);
+
+    let lastDone = 0;
+    const selectedFolder = folders.find((f) => f.id === selectedFolderId);
+    const scopeLabel = selectedFolder
+      ? `${selectedFolder.path}${includeSubfolders ? ' (com subpastas)' : ' (apenas esta pasta)'}`
+      : 'Todos os favoritos';
+
+    try {
+      const flagged = await auditBookmarks(
+        (progress) => {
+          lastDone = progress.done;
+          setAuditProgress(progress);
+        },
+        {
+          folderId: selectedFolderId || undefined,
+          includeSubfolders,
+          delayMs: 15500,
+          shouldCancel: () => cancelAuditRef.current,
+        }
+      );
+
+      const md = buildFlaggedMarkdown(flagged, {
+        scopeLabel,
+        checkedCount: lastDone,
+      });
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadTextFile(`escudolink-favoritos-alertas-${stamp}.md`, md);
+
+      setAuditSummary(
+        cancelAuditRef.current
+          ? `Auditoria interrompida (${lastDone} verificados). Relatório parcial baixado com ${flagged.length} alerta(s).`
+          : `Auditoria concluída (${lastDone} verificados). Relatório baixado com ${flagged.length} alerta(s).`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Falha ao auditar os favoritos.'
+      );
+    } finally {
+      cancelAuditRef.current = false;
+      setAuditing(false);
+    }
+  }
+
   const riskLabel =
     report?.risk === 'danger'
       ? 'PERIGO — Link suspeito'
@@ -88,9 +196,13 @@ export default function App() {
         : 'bg-emerald-950 text-emerald-200 border-emerald-700';
 
   const hops = Array.isArray(report?.hops) ? report.hops : [];
+  const chain = Array.isArray(report?.sanitization?.unwrappedChain)
+    ? report.sanitization.unwrappedChain
+    : [];
+  const removedParams = report?.sanitization?.removedParamsCount ?? 0;
 
   return (
-    <div className="w-[380px] min-h-[320px] bg-slate-950 text-slate-100 p-4 font-sans text-sm">
+    <div className="w-[400px] min-h-[340px] bg-slate-950 text-slate-100 p-4 font-sans text-sm">
       <div className="flex items-center justify-between mb-3">
         <h1 className="font-bold text-base tracking-tight">EscudoLink Pessoal</h1>
         <button
@@ -104,22 +216,38 @@ export default function App() {
 
       {showSettings ? (
         <div className="space-y-3 bg-slate-900 p-3 rounded border border-slate-800">
-          <label className="block text-xs text-slate-300">
-            Chave da API do VirusTotal (salva localmente)
-          </label>
-          <input
-            type="password"
-            value={vtApiKey}
-            onChange={(e) => setVtApiKey(e.target.value)}
-            placeholder="Cole sua API key aqui"
-            className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
-          />
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Chave da API do VirusTotal (salva localmente)
+            </label>
+            <input
+              type="password"
+              value={vtApiKey}
+              onChange={(e) => setVtApiKey(e.target.value)}
+              placeholder="Cole sua API key aqui"
+              className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Whitelist de domínios (1 por linha — sem sanitização)
+            </label>
+            <textarea
+              rows={4}
+              value={whitelistText}
+              onChange={(e) => setWhitelistText(e.target.value)}
+              placeholder={'exemplo.com.br\nmeusistema.local'}
+              className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs font-mono"
+            />
+          </div>
+
           <button
             type="button"
-            onClick={handleSaveKey}
+            onClick={handleSaveSettings}
             className="w-full py-1.5 rounded bg-sky-600 hover:bg-sky-500 font-medium text-xs"
           >
-            Salvar chave
+            Salvar configurações
           </button>
         </div>
       ) : (
@@ -134,7 +262,7 @@ export default function App() {
             />
             <button
               type="button"
-              disabled={loading}
+              disabled={loading || auditing}
               onClick={() => handleAnalyze(false)}
               className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 font-medium text-xs"
             >
@@ -142,15 +270,87 @@ export default function App() {
             </button>
           </div>
 
+          <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-300 font-medium">Relatório de favoritos</span>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleAuditBookmarks}
+                className={`px-2.5 py-1 rounded font-medium disabled:opacity-50 ${
+                  auditing
+                    ? 'bg-amber-700 hover:bg-amber-600 text-amber-50'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+                }`}
+              >
+                {auditing ? 'Cancelar e baixar' : 'Auditar favoritos (.md)'}
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <select
+                value={selectedFolderId}
+                disabled={auditing}
+                onChange={(e) => setSelectedFolderId(e.target.value)}
+                className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-slate-100 text-[11px] disabled:opacity-50"
+              >
+                <option value="">Todos os favoritos</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>
+                    {folder.path} ({includeSubfolders ? folder.totalCount : folder.directCount})
+                  </option>
+                ))}
+              </select>
+
+              {selectedFolderId && (
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeSubfolders}
+                    disabled={auditing}
+                    onChange={(e) => setIncludeSubfolders(e.target.checked)}
+                    className="rounded border-slate-700 bg-slate-950"
+                  />
+                  Incluir subpastas
+                </label>
+              )}
+            </div>
+
+            {auditProgress && (
+              <div className="text-[11px] text-slate-400 space-y-0.5">
+                <div>
+                  Progresso: <strong className="text-slate-200">{auditProgress.done}/{auditProgress.total}</strong> · Alertas:{' '}
+                  <strong className="text-amber-300">{auditProgress.flagged}</strong>
+                </div>
+                {auditProgress.currentUrl && (
+                  <div className="truncate font-mono text-slate-500">
+                    {auditProgress.currentUrl}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {auditSummary && (
+              <div className="text-[11px] text-emerald-300">{auditSummary}</div>
+            )}
+          </div>
+
           {report && (
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => handleAnalyze(true)}
-              className="text-xs text-sky-400 hover:underline disabled:opacity-50"
-            >
-              Forçar nova análise (ignorar cache)
-            </button>
+            <div className="flex items-center justify-between text-xs">
+              <button
+                type="button"
+                disabled={loading || auditing}
+                onClick={() => handleAnalyze(true)}
+                className="text-sky-400 hover:underline disabled:opacity-50"
+              >
+                Forçar nova análise (ignorar cache)
+              </button>
+              {report.fromCache && (
+                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                  Cache 24h
+                </span>
+              )}
+            </div>
           )}
 
           {errorMsg && (
@@ -166,6 +366,10 @@ export default function App() {
               </div>
 
               <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
+                <div>
+                  <span className="text-slate-400">URL original: </span>
+                  <span className="break-all">{report?.originalUrl ?? url}</span>
+                </div>
                 <div>
                   <span className="text-slate-400">Destino final: </span>
                   <span className="break-all">{report?.finalUrl ?? url}</span>
@@ -190,6 +394,31 @@ export default function App() {
                       : report?.vt?.message || report?.vt?.status || 'Sem dados'}
                   </span>
                 </div>
+              </div>
+
+              <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-300">Sanitização</span>
+                  <span className="text-slate-400">
+                    Trackers removidos: <strong className="text-slate-200">-{removedParams}</strong>
+                  </span>
+                </div>
+                <div className="text-slate-400">
+                  Desaninhamento:{' '}
+                  <span className="text-slate-200">
+                    {report?.sanitization?.wasUnwrapped ? 'Sim' : 'Não'} (profundidade{' '}
+                    {chain.length})
+                  </span>
+                </div>
+                {chain.length > 0 && (
+                  <ul className="space-y-1 pt-1 border-t border-slate-800">
+                    {chain.map((step, idx) => (
+                      <li key={`${step}-${idx}`} className="break-all text-slate-300 font-mono text-[11px]">
+                        <span className="text-slate-500">{idx + 1}.</span> {step}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
 
               <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
