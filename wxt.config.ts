@@ -6,6 +6,7 @@ export default defineConfig({
     description: 'Rastreador de redirecionamentos, idade de domínio (RDAP) e VirusTotal 100% local.',
     permissions: [
       'activeTab',
+      'bookmarks',
       'contextMenus',
       'storage',
       'tabs',
