@@ -8,6 +8,20 @@ import {
   type AuditProgress,
   type BookmarkFolderOption,
 } from '@/utils/bookmarksAudit';
+import {
+  loadScreenshotSettings,
+  saveScreenshotSettings,
+  type ScreenshotProviderId,
+} from '../../src/storage/screenshotSettings';
+
+interface ScreenshotPreviewData {
+  provider: ScreenshotProviderId;
+  url: string;
+  imageUrl: string;
+  reportUrl?: string;
+  capturedAt: number;
+  fromCache?: boolean;
+}
 
 function parseWhitelistInput(raw: string): string[] {
   return Array.from(
@@ -24,10 +38,23 @@ export default function App() {
   const [url, setUrl] = useState('');
   const [vtApiKey, setVtApiKey] = useState('');
   const [whitelistText, setWhitelistText] = useState('');
+
+  const [screenshotProvider, setScreenshotProvider] =
+    useState<ScreenshotProviderId>('screenshotrender');
+  const [screenshotRenderKey, setScreenshotRenderKey] = useState('');
+  const [urlscanApiKey, setUrlscanApiKey] = useState('');
+  const [screenshotFallbackEnabled, setScreenshotFallbackEnabled] = useState(false);
+
   const [showSettings, setShowSettings] = useState(false);
+  const [resultTab, setResultTab] = useState<'overview' | 'chain'>('overview');
+
   const [loading, setLoading] = useState(false);
+  const [screenshotLoading, setScreenshotLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<AnalysisReport | null>(null);
+  const [screenshot, setScreenshot] = useState<ScreenshotPreviewData | null>(null);
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const [zoomScale, setZoomScale] = useState<1 | 2>(1);
 
   const [folders, setFolders] = useState<BookmarkFolderOption[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState('');
@@ -70,23 +97,53 @@ export default function App() {
       }
     );
 
+    loadScreenshotSettings()
+      .then((cfg) => {
+        setScreenshotProvider(cfg.screenshotProvider);
+        setScreenshotRenderKey(cfg.screenshotRenderKey);
+        setUrlscanApiKey(cfg.urlscanApiKey);
+        setScreenshotFallbackEnabled(cfg.screenshotFallbackEnabled);
+      })
+      .catch(() => {});
+
     listBookmarkFolders()
       .then((list) => setFolders(list))
       .catch(() => setFolders([]));
   }, []);
 
-  function handleSaveSettings() {
+  useEffect(() => {
+    if (!zoomOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setZoomOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [zoomOpen]);
+
+  async function handleSaveSettings() {
     const whitelist = parseWhitelistInput(whitelistText);
     setWhitelistText(whitelist.join('\n'));
-    chrome.storage.local.set(
-      {
-        vtApiKey: vtApiKey.trim(),
-        whitelist,
-      },
-      () => {
-        setShowSettings(false);
-      }
-    );
+
+    await new Promise<void>((resolve) => {
+      chrome.storage.local.set(
+        {
+          vtApiKey: vtApiKey.trim(),
+          whitelist,
+        },
+        () => resolve()
+      );
+    });
+
+    await saveScreenshotSettings({
+      screenshotProvider,
+      screenshotRenderKey: screenshotRenderKey.trim(),
+      urlscanApiKey: urlscanApiKey.trim(),
+      screenshotFallbackEnabled,
+    });
+
+    setShowSettings(false);
   }
 
   async function handleAnalyze(forceRefresh = false) {
@@ -98,6 +155,8 @@ export default function App() {
 
     setLoading(true);
     setErrorMsg(null);
+    setScreenshot(null);
+    setResultTab('overview');
 
     try {
       const res = await chrome.runtime.sendMessage({
@@ -122,6 +181,41 @@ export default function App() {
       setReport(null);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleCaptureScreenshot(forceRefresh = false) {
+    const targetUrl = (report?.finalUrl || url).trim();
+    if (!targetUrl) {
+      setErrorMsg('Informe uma URL válida para gerar o print isolado.');
+      return;
+    }
+
+    setScreenshotLoading(true);
+    setErrorMsg(null);
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'CAPTURE_SCREENSHOT',
+        url: targetUrl,
+        forceRefresh,
+      });
+
+      if (!res?.ok || !res?.screenshot?.imageUrl) {
+        setErrorMsg(res?.error || 'Não foi possível gerar o screenshot isolado.');
+        return;
+      }
+
+      setScreenshot(res.screenshot as ScreenshotPreviewData);
+      setResultTab('overview');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Falha ao solicitar o screenshot ao service worker.'
+      );
+    } finally {
+      setScreenshotLoading(false);
     }
   }
 
@@ -202,7 +296,7 @@ export default function App() {
   const removedParams = report?.sanitization?.removedParamsCount ?? 0;
 
   return (
-    <div className="w-[400px] min-h-[340px] bg-slate-950 text-slate-100 p-4 font-sans text-sm">
+    <div className="w-[400px] min-h-[340px] bg-slate-950 text-slate-100 p-4 font-sans text-sm relative">
       <div className="flex items-center justify-between mb-3">
         <h1 className="font-bold text-base tracking-tight">EscudoLink Pessoal</h1>
         <button
@@ -227,6 +321,60 @@ export default function App() {
               placeholder="Cole sua API key aqui"
               className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
             />
+          </div>
+
+          <div className="pt-2 border-t border-slate-800 space-y-2.5">
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Provedor de screenshot isolado
+              </label>
+              <select
+                value={screenshotProvider}
+                onChange={(e) =>
+                  setScreenshotProvider(e.target.value as ScreenshotProviderId)
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
+              >
+                <option value="screenshotrender">ScreenshotRender (síncrono)</option>
+                <option value="urlscan">urlscan.io (assíncrono)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                API key — ScreenshotRender
+              </label>
+              <input
+                type="password"
+                value={screenshotRenderKey}
+                onChange={(e) => setScreenshotRenderKey(e.target.value)}
+                placeholder="Chave do ScreenshotRender"
+                className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                API key — urlscan.io
+              </label>
+              <input
+                type="password"
+                value={urlscanApiKey}
+                onChange={(e) => setUrlscanApiKey(e.target.value)}
+                placeholder="Chave do urlscan.io"
+                className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 text-xs"
+              />
+            </div>
+
+            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={screenshotFallbackEnabled}
+                onChange={(e) => setScreenshotFallbackEnabled(e.target.checked)}
+                className="rounded border-slate-700 bg-slate-950"
+              />
+              Alternar automaticamente para o outro provedor se faltar crédito/limite
+            </label>
           </div>
 
           <div>
@@ -365,80 +513,206 @@ export default function App() {
                 {riskLabel}
               </div>
 
-              <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
-                <div>
-                  <span className="text-slate-400">URL original: </span>
-                  <span className="break-all">{report?.originalUrl ?? url}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400">Destino final: </span>
-                  <span className="break-all">{report?.finalUrl ?? url}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400">Domínio: </span>
-                  <span>{report?.rdap?.domain ?? 'Não identificado'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400">Idade do domínio: </span>
-                  <span>
-                    {typeof report?.rdap?.ageDays === 'number'
-                      ? `${report.rdap.ageDays} dia(s)${report?.rdap?.isNew ? ' (Recente < 30d)' : ''}`
-                      : 'Indisponível'}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400">VirusTotal: </span>
-                  <span>
-                    {report?.vt?.status === 'ok'
-                      ? `${report?.vt?.malicious ?? 0} malicioso(s), ${report?.vt?.suspicious ?? 0} suspeito(s), ${report?.vt?.harmless ?? 0} limpo(s)`
-                      : report?.vt?.message || report?.vt?.status || 'Sem dados'}
-                  </span>
-                </div>
+              <div className="flex gap-2 border-b border-slate-800 pb-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setResultTab('overview')}
+                  className={`px-2 py-1 rounded ${
+                    resultTab === 'overview'
+                      ? 'bg-slate-800 text-slate-100 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Resumo & Print
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultTab('chain')}
+                  className={`px-2 py-1 rounded ${
+                    resultTab === 'chain'
+                      ? 'bg-slate-800 text-slate-100 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Sanitização & Saltos ({hops.length})
+                </button>
               </div>
 
-              <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-300">Sanitização</span>
-                  <span className="text-slate-400">
-                    Trackers removidos: <strong className="text-slate-200">-{removedParams}</strong>
-                  </span>
-                </div>
-                <div className="text-slate-400">
-                  Desaninhamento:{' '}
-                  <span className="text-slate-200">
-                    {report?.sanitization?.wasUnwrapped ? 'Sim' : 'Não'} (profundidade{' '}
-                    {chain.length})
-                  </span>
-                </div>
-                {chain.length > 0 && (
-                  <ul className="space-y-1 pt-1 border-t border-slate-800">
-                    {chain.map((step, idx) => (
-                      <li key={`${step}-${idx}`} className="break-all text-slate-300 font-mono text-[11px]">
-                        <span className="text-slate-500">{idx + 1}.</span> {step}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+              {resultTab === 'overview' ? (
+                <div className="space-y-2.5">
+                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
+                    <div>
+                      <span className="text-slate-400">URL original: </span>
+                      <span className="break-all">{report?.originalUrl ?? url}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Destino final: </span>
+                      <span className="break-all">{report?.finalUrl ?? url}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Domínio: </span>
+                      <span>{report?.rdap?.domain ?? 'Não identificado'}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Idade do domínio: </span>
+                      <span>
+                        {typeof report?.rdap?.ageDays === 'number'
+                          ? `${report.rdap.ageDays} dia(s)${report?.rdap?.isNew ? ' (Recente < 30d)' : ''}`
+                          : 'Indisponível'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">VirusTotal: </span>
+                      <span>
+                        {report?.vt?.status === 'ok'
+                          ? `${report?.vt?.malicious ?? 0} malicioso(s), ${report?.vt?.suspicious ?? 0} suspeito(s), ${report?.vt?.harmless ?? 0} limpo(s)`
+                          : report?.vt?.message || report?.vt?.status || 'Sem dados'}
+                      </span>
+                    </div>
+                  </div>
 
-              <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
-                <div className="font-semibold text-slate-300">
-                  Caminho / Saltos ({hops.length})
+                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-300">
+                        Screenshot isolado
+                        {screenshot?.provider ? ` (${screenshot.provider})` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={screenshotLoading || loading}
+                        onClick={() => handleCaptureScreenshot(Boolean(screenshot))}
+                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100"
+                      >
+                        {screenshotLoading
+                          ? 'Capturando...'
+                          : screenshot
+                            ? 'Atualizar print'
+                            : 'Gerar print isolado'}
+                      </button>
+                    </div>
+
+                    {screenshot?.imageUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setZoomScale(1);
+                          setZoomOpen(true);
+                        }}
+                        className="block w-full overflow-hidden rounded border border-slate-700 text-left"
+                        title="Clique para ampliar"
+                      >
+                        <img
+                          src={screenshot.imageUrl}
+                          alt="Preview isolado do destino"
+                          className="max-h-40 w-full object-cover"
+                        />
+                        <div className="bg-slate-950/90 px-2 py-1 text-[11px] text-sky-400">
+                          Clique na imagem para ampliar
+                        </div>
+                      </button>
+                    ) : (
+                      <div className="text-[11px] text-slate-400">
+                        Nenhum print gerado para este destino ainda.
+                      </div>
+                    )}
+                  </div>
                 </div>
-                {hops.length === 0 ? (
-                  <div className="text-slate-400">Nenhum salto registrado.</div>
-                ) : (
-                  <ul className="space-y-1">
-                    {hops.map((hop, idx) => (
-                      <li key={`${hop?.url ?? 'hop'}-${idx}`} className="break-all text-slate-300">
-                        <span className="text-slate-500">{idx + 1}.</span> [{hop?.status ?? 0} / {hop?.type ?? 'final'}] {hop?.url ?? ''}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-300">Sanitização</span>
+                      <span className="text-slate-400">
+                        Trackers removidos:{' '}
+                        <strong className="text-slate-200">-{removedParams}</strong>
+                      </span>
+                    </div>
+                    <div className="text-slate-400">
+                      Desaninhamento:{' '}
+                      <span className="text-slate-200">
+                        {report?.sanitization?.wasUnwrapped ? 'Sim' : 'Não'} (profundidade{' '}
+                        {chain.length})
+                      </span>
+                    </div>
+                    {chain.length > 0 && (
+                      <ul className="space-y-1 pt-1 border-t border-slate-800">
+                        {chain.map((step, idx) => (
+                          <li
+                            key={`${step}-${idx}`}
+                            className="break-all text-slate-300 font-mono text-[11px]"
+                          >
+                            <span className="text-slate-500">{idx + 1}.</span> {step}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs space-y-1">
+                    <div className="font-semibold text-slate-300">
+                      Caminho / Saltos ({hops.length})
+                    </div>
+                    {hops.length === 0 ? (
+                      <div className="text-slate-400">Nenhum salto registrado.</div>
+                    ) : (
+                      <ul className="space-y-1">
+                        {hops.map((hop, idx) => (
+                          <li
+                            key={`${hop?.url ?? 'hop'}-${idx}`}
+                            className="break-all text-slate-300"
+                          >
+                            <span className="text-slate-500">{idx + 1}.</span> [
+                            {hop?.status ?? 0} / {hop?.type ?? 'final'}] {hop?.url ?? ''}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
+        </div>
+      )}
+
+      {zoomOpen && screenshot?.imageUrl && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-black/95 p-3"
+          onClick={() => setZoomOpen(false)}
+        >
+          <div
+            className="mb-2 flex items-center justify-between text-xs text-slate-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span>Print ({screenshot.provider})</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setZoomScale((s) => (s === 1 ? 2 : 1))}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700"
+              >
+                {zoomScale === 1 ? 'Zoom 2x' : 'Ajustar'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomOpen(false)}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+          <div
+            className="flex-1 overflow-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={screenshot.imageUrl}
+              alt="Screenshot ampliado"
+              style={{ width: zoomScale === 2 ? '200%' : '100%' }}
+              className="mx-auto h-auto rounded"
+            />
+          </div>
         </div>
       )}
     </div>

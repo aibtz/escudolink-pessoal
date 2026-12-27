@@ -1,6 +1,7 @@
 import { analyzeUrl } from '@/utils/analyzer';
 import { checkDomainAge } from '@/utils/rdap';
 import { sanitizeUrl } from '@/utils/urlSanitizer';
+import { captureIsolatedScreenshot } from '@/src/background/screenshot/service';
 
 export default defineBackground(() => {
   chrome.runtime.onInstalled.addListener(() => {
@@ -65,7 +66,7 @@ export default defineBackground(() => {
   });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message.type === 'ANALYZE_URL') {
+    if (message?.type === 'ANALYZE_URL') {
       analyzeUrl(message.url, message.forceRefresh)
         .then((report) =>
           sendResponse({
@@ -76,6 +77,24 @@ export default defineBackground(() => {
           })
         )
         .catch((err) => sendResponse({ ok: false, error: String(err) }));
+      return true;
+    }
+
+    if (message?.type === 'CAPTURE_SCREENSHOT') {
+      captureIsolatedScreenshot(
+        String(message.url || ''),
+        Boolean(message.forceRefresh)
+      )
+        .then((screenshot) => sendResponse({ ok: true, screenshot }))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Falha ao capturar screenshot isolado.',
+          })
+        );
       return true;
     }
   });
